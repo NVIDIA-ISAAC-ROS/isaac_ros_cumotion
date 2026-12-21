@@ -106,8 +106,8 @@ protected:
   /// realtime buffer and push to rmpflow_ via setPoseTarget. Returns true when
   /// at least one valid target is active. Until then, update() holds the
   /// activation (or last commanded) joint position instead of evaluating
-  /// autonomous RMP objectives.
-  virtual bool ApplyPoseTargetsToRmpflow() = 0;
+  /// autonomous RMP objectives. dt is the update period in seconds.
+  virtual bool ApplyPoseTargetsToRmpflow(double dt) = 0;
 
   /// Per-cycle hook: bring `joint_position_integrated_` / `joint_velocity_integrated_`
   /// closer to the measured `joint_position_` / `joint_velocity_`. The two
@@ -139,13 +139,27 @@ protected:
   /// Synchronize read-only joint transforms before initialization and IK evaluation.
   bool UpdateTrackedJoints(bool require_finite);
 
-  // ---- Shared state (protected so subclasses can read/write) ------------
+  const std::vector<std::string> & GetJointNames() const {return joint_names_;}
+  cumotion::Kinematics & GetKinematics() {return *kinematics_;}
+  cumotion::RmpFlow * GetRmpFlow() {return rmpflow_.get();}
+  const Eigen::VectorXd & GetIntegratedPosition() const {return joint_position_integrated_;}
+  void SetJointCommandPolicy(
+    std::vector<double> kp, std::vector<double> kd, bool zero_velocity);
+  void BlendIntegratorToHardware(double alpha);
+  double GetMaxJointDrift() const;
+  void ResetIntegratorToHardware();
+
+private:
+  friend class InspectableIk;
+
+  bool ConfigureTrackedJoints(const std::string & urdf_path);
 
   // Parameters set in on_configure()
   std::vector<std::string> joint_names_{};
   std::vector<std::string> tracked_joint_names_{};
   std::string command_prefix_{};
   std::string command_suffix_{};
+  bool enable_feedforward_effort_{true};
 
   // Per-joint command policy. Defaults: NaN kp/kd to defer to safety_controller's
   // fallback gains; velocity = v_target_(i). Subclasses may provide scalar or

@@ -51,7 +51,7 @@ protected:
   void OnSubclassActivate() override;
   void OnSubclassDeactivate() override;
   void OnSubclassCleanup() override;
-  bool ApplyPoseTargetsToRmpflow() override;
+  bool ApplyPoseTargetsToRmpflow(double dt) override;
   void SyncIntegratorToHardware(double dt) override;
 
 private:

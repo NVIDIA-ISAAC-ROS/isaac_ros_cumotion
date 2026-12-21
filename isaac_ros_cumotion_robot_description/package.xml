@@ -17,7 +17,7 @@
    limitations under the License.
   -->
   <name>isaac_ros_cumotion_robot_description</name>
-  <version>5.1.0</version>
+  <version>5.2.0</version>
   <description>Package containing XRDF (extended robot description format) files for various robots</description>
   <maintainer email="isaac-ros-maintainers@nvidia.com">Isaac ROS Maintainers</maintainer>
   <license>Apache-2.0</license>

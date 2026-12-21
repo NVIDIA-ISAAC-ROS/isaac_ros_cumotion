@@ -17,7 +17,7 @@
    limitations under the License.
   -->
   <name>isaac_ros_cumotion_controllers</name>
-  <version>5.1.0</version>
+  <version>5.2.0</version>
   <description>ROS 2 control controllers using cuMotion (e.g. IK via RMPflow)</description>
   <maintainer email="isaac-ros-maintainers@nvidia.com">Isaac ROS Maintainers</maintainer>
   <license>Apache-2.0</license>
@@ -54,6 +54,9 @@
   <!-- Python marker node deps -->
   <exec_depend>interactive_markers</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_index_cpp</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

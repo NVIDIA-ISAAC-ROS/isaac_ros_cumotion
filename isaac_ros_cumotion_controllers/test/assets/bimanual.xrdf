@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+
+format: xrdf
+format_version: 2.0
+
+default_joint_positions:
+  left_joint: 0.0
+  right_joint: 0.0
+
+cspace:
+  joint_names: [left_joint, right_joint]
+  acceleration_limits: [120.0, 120.0]
+  jerk_limits: [1200.0, 1200.0]
+
+tool_frames: [left_arm, right_arm]

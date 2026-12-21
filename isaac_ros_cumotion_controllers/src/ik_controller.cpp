@@ -42,9 +42,9 @@ controller_interface::CallbackReturn IkController::DeclareSubclassParameters()
 
 void IkController::ConfigureEndEffectors()
 {
-  ee_frame_handle_ = kinematics_->frame(ee_frame_name_in_);
-  ee_frame_name_ = kinematics_->frameName(ee_frame_handle_);
-  rmpflow_->addTargetFrame(ee_frame_name_);
+  ee_frame_handle_ = GetKinematics().frame(ee_frame_name_in_);
+  ee_frame_name_ = GetKinematics().frameName(ee_frame_handle_);
+  GetRmpFlow()->addTargetFrame(ee_frame_name_);
   // cuMotion can silently substitute a parent link for a non-kinematics frame.
   RCLCPP_INFO(get_node()->get_logger(),
     "IkController EE frame: requested '%s' -> resolved '%s'",
@@ -70,17 +70,17 @@ void IkController::SubscribeToReferencePose(
 
 void IkController::OnSubclassActivate()
 {
-  rmpflow_->setPoseTarget(ee_frame_name_,
-    kinematics_->pose(joint_position_integrated_, ee_frame_handle_));
-  rmpflow_->setCSpaceAttractor(joint_position_integrated_);
+  GetRmpFlow()->setPoseTarget(ee_frame_name_,
+    GetKinematics().pose(GetIntegratedPosition(), ee_frame_handle_));
+  GetRmpFlow()->setCSpaceAttractor(GetIntegratedPosition());
   pose_target_buffer_.writeFromNonRT(std::nullopt);
 }
 
 void IkController::OnSubclassDeactivate()
 {
   pose_target_buffer_.writeFromNonRT(std::nullopt);
-  if (rmpflow_) {
-    rmpflow_->clearPoseTarget(ee_frame_name_);
+  if (GetRmpFlow()) {
+    GetRmpFlow()->clearPoseTarget(ee_frame_name_);
   }
 }
 
@@ -90,11 +90,11 @@ void IkController::OnSubclassCleanup()
   pose_target_buffer_.writeFromNonRT(std::nullopt);
 }
 
-bool IkController::ApplyPoseTargetsToRmpflow()
+bool IkController::ApplyPoseTargetsToRmpflow([[maybe_unused]] double dt)
 {
   const auto target = *pose_target_buffer_.readFromRT();
   if (target && IsPoseDataFinite(*target)) {
-    rmpflow_->setPoseTarget(ee_frame_name_,
+    GetRmpFlow()->setPoseTarget(ee_frame_name_,
       cumotion::Pose3(cumotion::Rotation3(target->second), target->first));
     return true;
   }
@@ -107,10 +107,7 @@ void IkController::SyncIntegratorToHardware(double dt)
   // while the integrator runs at full speed; the LPF keeps them aligned.
   if (integrator_sync_time_constant_ <= 0.0) {return;}
   const double alpha = dt / (integrator_sync_time_constant_ + dt);
-  joint_position_integrated_ +=
-    alpha * (joint_position_ - joint_position_integrated_);
-  joint_velocity_integrated_ +=
-    alpha * (joint_velocity_ - joint_velocity_integrated_);
+  BlendIntegratorToHardware(alpha);
 }
 
 }  // namespace cumotion_controllers

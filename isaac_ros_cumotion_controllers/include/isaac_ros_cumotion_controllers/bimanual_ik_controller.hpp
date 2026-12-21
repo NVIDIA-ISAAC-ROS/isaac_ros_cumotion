@@ -17,6 +17,8 @@
 #ifndef ISAAC_ROS_CUMOTION_CONTROLLERS__BIMANUAL_IK_CONTROLLER_HPP_
 #define ISAAC_ROS_CUMOTION_CONTROLLERS__BIMANUAL_IK_CONTROLLER_HPP_
 
+#include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -38,12 +40,18 @@ struct PoseTargets
 {
   std::optional<PoseData> right{};
   std::optional<PoseData> left{};
+  std::optional<std::uint64_t> sequence{};
 };
 
 /// Bimanual cuMotion IK controller. Subscribes to a `NamedPoseArray` with
 /// `left` and `right` end-effector targets, runs an open-loop integrator
-/// hard-snapped to hardware on L2 drift, and writes fixed kp / kd command
-/// values (v_cmd held at 0 for the GR00T deployment).
+/// resynchronized when the largest per-joint hardware drift exceeds the limit,
+/// and writes fixed kp / kd commands with zero commanded velocity.
+/// An expired stream holds both arms at their last joint commands. The
+/// partial_reference_policy selects how missing or invalid arm targets behave.
+/// Age starts at zero when update() observes a new sequence and
+/// accumulates non-negative update periods, not ROS clock timestamps.
+/// The timeout is disabled by default.
 class BimanualIkController : public IkControllerBase
 {
 public:
@@ -57,16 +65,23 @@ protected:
   void OnSubclassActivate() override;
   void OnSubclassDeactivate() override;
   void OnSubclassCleanup() override;
-  bool ApplyPoseTargetsToRmpflow() override;
+  bool ApplyPoseTargetsToRmpflow(double dt) override;
   void SyncIntegratorToHardware(double dt) override;
 
 private:
+  friend class InspectableIk;
+
   // Parameters
   std::string left_ee_frame_name_in_{};
   std::string right_ee_frame_name_in_{};
   std::string left_ee_command_frame_name_{};
   std::string right_ee_command_frame_name_{};
   double drift_reset_threshold_{};
+  std::chrono::duration<double> reference_timeout_{};
+  std::chrono::duration<double> reference_age_{};
+  bool hold_on_partial_reference_{};
+  std::optional<std::uint64_t> last_seen_sequence_{};
+  std::uint64_t reference_sequence_{0};
 
   // Resolved EE
   cumotion::Kinematics::FrameHandle left_ee_frame_handle_{};

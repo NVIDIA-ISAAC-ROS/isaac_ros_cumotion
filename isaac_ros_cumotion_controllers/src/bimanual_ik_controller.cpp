@@ -16,6 +16,7 @@
 
 #include "isaac_ros_cumotion_controllers/bimanual_ik_controller.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <exception>
@@ -66,35 +67,54 @@ controller_interface::CallbackReturn BimanualIkController::DeclareSubclassParame
   right_ee_command_frame_name_ = auto_declare<std::string>(
     "right_ee_command_frame", right_ee_frame_name_in_);
   drift_reset_threshold_ = auto_declare<double>("drift_reset_threshold", 0.5);
+  const double reference_timeout = auto_declare<double>("reference_timeout", 0.0);
+  const auto partial_reference_policy = auto_declare<std::string>(
+    "partial_reference_policy", "legacy");
 
   // Per-joint gains + v_cmd=0 match the GR00T safety_controller chaining contract.
   try {
-    kp_command_values_ = isaac_ros_deploy_ros2_control::utils::resolve_gains_from_params(
-      *get_node(), "kp", joint_names_, 20.0);
-    kd_command_values_ = isaac_ros_deploy_ros2_control::utils::resolve_gains_from_params(
-      *get_node(), "kd", joint_names_, 1.0);
+    SetJointCommandPolicy(
+      isaac_ros_deploy_ros2_control::utils::resolve_gains_from_params(
+        *get_node(), "kp", GetJointNames(), 20.0),
+      isaac_ros_deploy_ros2_control::utils::resolve_gains_from_params(
+        *get_node(), "kd", GetJointNames(), 1.0), true);
   } catch (const std::exception & e) {
     RCLCPP_ERROR(get_node()->get_logger(), "Failed to resolve per-joint gains: %s", e.what());
     return controller_interface::CallbackReturn::ERROR;
   }
-  zero_velocity_command_ = true;
 
   if (!std::isfinite(drift_reset_threshold_) || drift_reset_threshold_ <= 0.0) {
     RCLCPP_ERROR(get_node()->get_logger(),
       "drift_reset_threshold must be positive and finite (got %f)", drift_reset_threshold_);
     return controller_interface::CallbackReturn::ERROR;
   }
+  if (!std::isfinite(reference_timeout) || reference_timeout < 0.0) {
+    RCLCPP_ERROR(get_node()->get_logger(),
+      "reference_timeout must be finite and non-negative (got %f)", reference_timeout);
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  if (partial_reference_policy != "legacy" && partial_reference_policy != "hold" &&
+    partial_reference_policy != "retain")
+  {
+    RCLCPP_ERROR(get_node()->get_logger(),
+      "partial_reference_policy must be legacy, hold, or retain (got %s)",
+      partial_reference_policy.c_str());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  reference_timeout_ = std::chrono::duration<double>(reference_timeout);
+  hold_on_partial_reference_ = partial_reference_policy == "hold" ||
+    (partial_reference_policy == "legacy" && reference_timeout > 0.0);
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
 void BimanualIkController::ConfigureEndEffectors()
 {
-  left_ee_frame_handle_ = kinematics_->frame(left_ee_frame_name_in_);
-  right_ee_frame_handle_ = kinematics_->frame(right_ee_frame_name_in_);
-  left_ee_frame_name_ = kinematics_->frameName(left_ee_frame_handle_);
-  right_ee_frame_name_ = kinematics_->frameName(right_ee_frame_handle_);
-  rmpflow_->addTargetFrame(left_ee_frame_name_);
-  rmpflow_->addTargetFrame(right_ee_frame_name_);
+  left_ee_frame_handle_ = GetKinematics().frame(left_ee_frame_name_in_);
+  right_ee_frame_handle_ = GetKinematics().frame(right_ee_frame_name_in_);
+  left_ee_frame_name_ = GetKinematics().frameName(left_ee_frame_handle_);
+  right_ee_frame_name_ = GetKinematics().frameName(right_ee_frame_handle_);
+  GetRmpFlow()->addTargetFrame(left_ee_frame_name_);
+  GetRmpFlow()->addTargetFrame(right_ee_frame_name_);
   // cuMotion can silently substitute a parent link for a non-kinematics frame.
   RCLCPP_INFO(get_node()->get_logger(),
     "BimanualIkController EE frames: left '%s' -> '%s', right '%s' -> '%s'",
@@ -124,6 +144,7 @@ void BimanualIkController::SubscribeToReferencePose(
       }
 
       PoseTargets targets;
+      targets.sequence = ++reference_sequence_;
       targets.left = left_pose ? ExtractAndTransformPose(
         msg->header, *left_pose, left_ee_command_frame_name_, left_ee_frame_name_) :
       std::nullopt;
@@ -136,21 +157,23 @@ void BimanualIkController::SubscribeToReferencePose(
 
 void BimanualIkController::OnSubclassActivate()
 {
-  rmpflow_->setPoseTarget(left_ee_frame_name_,
-    kinematics_->pose(joint_position_integrated_, left_ee_frame_handle_));
-  rmpflow_->setPoseTarget(right_ee_frame_name_,
-    kinematics_->pose(joint_position_integrated_, right_ee_frame_handle_));
+  GetRmpFlow()->setPoseTarget(left_ee_frame_name_,
+    GetKinematics().pose(GetIntegratedPosition(), left_ee_frame_handle_));
+  GetRmpFlow()->setPoseTarget(right_ee_frame_name_,
+    GetKinematics().pose(GetIntegratedPosition(), right_ee_frame_handle_));
   // Seed the null-space objective from the live state so activation holds the
   // robot still until a reference pose arrives.
-  rmpflow_->setCSpaceAttractor(joint_position_integrated_);
+  GetRmpFlow()->setCSpaceAttractor(GetIntegratedPosition());
   pose_targets_buffer_.writeFromNonRT(PoseTargets{});
+  reference_age_ = std::chrono::duration<double>::zero();
+  last_seen_sequence_.reset();
 }
 
 void BimanualIkController::OnSubclassDeactivate()
 {
-  if (rmpflow_) {
-    rmpflow_->clearPoseTarget(left_ee_frame_name_);
-    rmpflow_->clearPoseTarget(right_ee_frame_name_);
+  if (GetRmpFlow()) {
+    GetRmpFlow()->clearPoseTarget(left_ee_frame_name_);
+    GetRmpFlow()->clearPoseTarget(right_ee_frame_name_);
   }
 }
 
@@ -163,20 +186,43 @@ void BimanualIkController::OnSubclassCleanup()
   pose_targets_buffer_.writeFromNonRT(PoseTargets{});
 }
 
-bool BimanualIkController::ApplyPoseTargetsToRmpflow()
+bool BimanualIkController::ApplyPoseTargetsToRmpflow(double dt)
 {
   const auto targets = *pose_targets_buffer_.readFromRT();
+  if (!targets.sequence) {
+    return false;
+  }
+  if (targets.sequence != last_seen_sequence_) {
+    last_seen_sequence_ = targets.sequence;
+    reference_age_ = std::chrono::duration<double>::zero();
+  } else {
+    reference_age_ += std::chrono::duration<double>(std::max(0.0, dt));
+  }
+  if (reference_timeout_ > std::chrono::duration<double>::zero() &&
+    reference_age_ > reference_timeout_)
+  {
+    return false;
+  }
+  const bool right_valid = targets.right && IsPoseDataFinite(*targets.right);
+  const bool left_valid = targets.left && IsPoseDataFinite(*targets.left);
+  if (hold_on_partial_reference_ && (!right_valid || !left_valid)) {
+    return false;
+  }
   bool has_active_target = false;
-  if (targets.right && IsPoseDataFinite(*targets.right)) {
-    rmpflow_->setPoseTarget(right_ee_frame_name_,
+  if (right_valid) {
+    GetRmpFlow()->setPoseTarget(right_ee_frame_name_,
       cumotion::Pose3(cumotion::Rotation3(targets.right->second), targets.right->first));
     has_active_target = true;
   }
-  if (targets.left && IsPoseDataFinite(*targets.left)) {
-    rmpflow_->setPoseTarget(left_ee_frame_name_,
+  if (left_valid) {
+    GetRmpFlow()->setPoseTarget(left_ee_frame_name_,
       cumotion::Pose3(cumotion::Rotation3(targets.left->second), targets.left->first));
     has_active_target = true;
   }
+  // Preserve the command-space position across stream handoffs. Snapping to
+  // measured position here would turn a normal impedance tracking offset into
+  // a command step. Activation already seeds measured state; subsequent drift
+  // is handled by the existing drift threshold in SyncIntegratorToHardware.
   return has_active_target;
 }
 
@@ -186,15 +232,13 @@ void BimanualIkController::SyncIntegratorToHardware([[maybe_unused]] double dt)
   // runs open-loop otherwise. An L2 norm would scale with the number of
   // controlled joints and spuriously reset when several joints each have a
   // small, acceptable tracking error.
-  const double drift =
-    (joint_position_integrated_ - joint_position_).cwiseAbs().maxCoeff();
+  const double drift = GetMaxJointDrift();
   if (drift > drift_reset_threshold_) {
     RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
       "Maximum joint integrator drift %.3f rad exceeds threshold %.3f — "
       "resetting to hardware state",
       drift, drift_reset_threshold_);
-    joint_position_integrated_ = joint_position_;
-    joint_velocity_integrated_ = joint_velocity_;
+    ResetIntegratorToHardware();
   }
 }
 

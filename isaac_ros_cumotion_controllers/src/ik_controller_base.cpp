@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 #include "cumotion/cumotion.h"
 #include "cumotion/robot_description.h"
@@ -37,6 +38,31 @@ namespace isaac_ros
 {
 namespace cumotion_controllers
 {
+
+void IkControllerBase::SetJointCommandPolicy(
+  std::vector<double> kp, std::vector<double> kd, bool zero_velocity)
+{
+  kp_command_values_ = std::move(kp);
+  kd_command_values_ = std::move(kd);
+  zero_velocity_command_ = zero_velocity;
+}
+
+void IkControllerBase::BlendIntegratorToHardware(double alpha)
+{
+  joint_position_integrated_ += alpha * (joint_position_ - joint_position_integrated_);
+  joint_velocity_integrated_ += alpha * (joint_velocity_ - joint_velocity_integrated_);
+}
+
+double IkControllerBase::GetMaxJointDrift() const
+{
+  return (joint_position_integrated_ - joint_position_).cwiseAbs().maxCoeff();
+}
+
+void IkControllerBase::ResetIntegratorToHardware()
+{
+  joint_position_integrated_ = joint_position_;
+  joint_velocity_integrated_ = joint_velocity_;
+}
 
 void IkControllerBase::ApplyVelocityCap(cumotion::RmpFlowConfig & config, double max_velocity)
 {
@@ -97,6 +123,49 @@ controller_interface::CallbackReturn IkControllerBase::on_init()
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
+bool IkControllerBase::ConfigureTrackedJoints(const std::string & urdf_path)
+{
+  tracked_links_.clear();
+  tracked_data_.reset();
+  if (tracked_joint_names_.empty()) {
+    return true;
+  }
+  try {
+    tracked_model_ = pinocchio::Model{};
+    pinocchio::urdf::buildModel(urdf_path, tracked_model_);
+    tracked_data_ = std::make_unique<pinocchio::Data>(tracked_model_);
+    tracked_positions_ = pinocchio::neutral(tracked_model_);
+    std::unordered_set<std::string> seen;
+    for (const auto & joint : tracked_joint_names_) {
+      if (!seen.insert(joint).second ||
+        std::find(joint_names_.begin(), joint_names_.end(), joint) != joint_names_.end() ||
+        !tracked_model_.existJointName(joint))
+      {
+        throw std::invalid_argument("Invalid, duplicate, or controlled tracked joint: " + joint);
+      }
+      const auto joint_id = tracked_model_.getJointId(joint);
+      if (tracked_model_.nqs[joint_id] != 1 || tracked_model_.nvs[joint_id] != 1) {
+        throw std::invalid_argument("Tracked joint must have one position coordinate: " + joint);
+      }
+      const auto joint_frame = tracked_model_.getFrameId(joint, pinocchio::JOINT);
+      const auto child = std::find_if(
+        tracked_model_.frames.begin(), tracked_model_.frames.end(),
+        [&](const auto & frame) {
+          return frame.type == pinocchio::BODY && frame.parentFrame == joint_frame;
+        });
+      if (child == tracked_model_.frames.end()) {
+        throw std::invalid_argument("No child link for tracked joint: " + joint);
+      }
+      tracked_links_.push_back({
+              tracked_model_.idx_qs[joint_id], joint_id, kinematics_->frame(child->name)});
+    }
+  } catch (const std::exception & error) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Cannot configure tracked joints: %s", error.what());
+    return false;
+  }
+  return true;
+}
+
 controller_interface::CallbackReturn IkControllerBase::on_configure(
   const rclcpp_lifecycle::State &)
 {
@@ -105,8 +174,10 @@ controller_interface::CallbackReturn IkControllerBase::on_configure(
   const std::filesystem::path urdf_path = auto_declare<std::string>("urdf_path", "");
   const std::filesystem::path xrdf_path = auto_declare<std::string>("xrdf_path", "");
   const std::filesystem::path rmpflow_config = auto_declare<std::string>("rmpflow_config_path", "");
+  const std::string configured_base_frame = auto_declare<std::string>("robot_base_frame", "");
   command_prefix_ = auto_declare<std::string>("command_prefix", "");
   command_suffix_ = auto_declare<std::string>("command_suffix", "");
+  enable_feedforward_effort_ = auto_declare<bool>("enable_feedforward_effort", true);
   const auto pose_topic = auto_declare<std::string>("pose_topic", "~/reference_pose");
   const double max_joint_velocity = auto_declare<double>("max_joint_velocity", -1.0);
 
@@ -122,7 +193,6 @@ controller_interface::CallbackReturn IkControllerBase::on_configure(
     RCLCPP_ERROR(n.get_logger(), "urdf_path, xrdf_path, and rmpflow_config_path must all be set");
     return controller_interface::CallbackReturn::ERROR;
   }
-
   auto robot_description = cumotion::LoadRobotFromFile(xrdf_path, urdf_path);
   if (!robot_description) {
     RCLCPP_ERROR(n.get_logger(), "Failed to load robot description from '%s' / '%s'",
@@ -138,45 +208,17 @@ controller_interface::CallbackReturn IkControllerBase::on_configure(
 
   kinematics_ = robot_description->kinematics();
   base_frame_ = kinematics_->frameName(kinematics_->baseFrame());
+  if (!configured_base_frame.empty() && configured_base_frame != base_frame_) {
+    RCLCPP_ERROR(n.get_logger(),
+      "Configured robot_base_frame '%s' does not match cuMotion XRDF base '%s'",
+      configured_base_frame.c_str(), base_frame_.c_str());
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
   // Read-only joints stay outside the arm c-space. Their child-link transforms
   // must follow measured waist positions rather than the fixed XRDF defaults.
-  tracked_links_.clear();
-  tracked_data_.reset();
-  if (!tracked_joint_names_.empty()) {
-    try {
-      tracked_model_ = pinocchio::Model{};
-      pinocchio::urdf::buildModel(urdf_path.string(), tracked_model_);
-      tracked_data_ = std::make_unique<pinocchio::Data>(tracked_model_);
-      tracked_positions_ = pinocchio::neutral(tracked_model_);
-      std::unordered_set<std::string> seen;
-      for (const auto & joint : tracked_joint_names_) {
-        if (!seen.insert(joint).second ||
-          std::find(joint_names_.begin(), joint_names_.end(), joint) != joint_names_.end() ||
-          !tracked_model_.existJointName(joint))
-        {
-          throw std::invalid_argument("Invalid, duplicate, or controlled tracked joint: " + joint);
-        }
-        const auto id = tracked_model_.getJointId(joint);
-        if (tracked_model_.nqs[id] != 1 || tracked_model_.nvs[id] != 1) {
-          throw std::invalid_argument("Tracked joint must have one position coordinate: " + joint);
-        }
-        const auto joint_frame = tracked_model_.getFrameId(joint, pinocchio::JOINT);
-        const auto child = std::find_if(
-          tracked_model_.frames.begin(), tracked_model_.frames.end(),
-          [&](const auto & frame) {
-            return frame.type == pinocchio::BODY && frame.parentFrame == joint_frame;
-          });
-        if (child == tracked_model_.frames.end()) {
-          throw std::invalid_argument("No child link for tracked joint: " + joint);
-        }
-        tracked_links_.push_back({
-                tracked_model_.idx_qs[id], id, kinematics_->frame(child->name)});
-      }
-    } catch (const std::exception & e) {
-      RCLCPP_ERROR(n.get_logger(), "Cannot configure tracked joints: %s", e.what());
-      return controller_interface::CallbackReturn::ERROR;
-    }
+  if (!ConfigureTrackedJoints(urdf_path.string())) {
+    return controller_interface::CallbackReturn::ERROR;
   }
 
   auto world = cumotion::CreateWorld();
@@ -194,20 +236,16 @@ controller_interface::CallbackReturn IkControllerBase::on_configure(
 
   ConfigureEndEffectors();
 
-  // Validate every controller joint against cuMotion's actuated-joint (cSpace)
-  // names: the RMPflow/kinematics state we feed in is ordered by joint_names_, so a
-  // joint absent from the planning model would corrupt the IK solve. The
-  // inverse-dynamics map is validated separately against the solver's own model
-  // below, since that model is built independently from the URDF.
-  for (const auto & joint : joint_names_) {
-    bool found = false;
-    for (int i = 0; i < robot_description->numCSpaceCoords() && !found; ++i) {
-      found = robot_description->cSpaceCoordName(i) == joint;
-    }
-    if (!found) {
+  // Kinematics and RMPflow consume state vectors in c-space order. Membership
+  // alone is insufficient because a permutation silently applies each measured
+  // state and command to a different joint.
+  for (size_t i = 0; i < joint_names_.size(); ++i) {
+    const auto & expected = robot_description->cSpaceCoordName(static_cast<int>(i));
+    if (expected != joint_names_[i]) {
       RCLCPP_ERROR(n.get_logger(),
-        "Joint '%s' not found in the cuMotion planning model — refusing to configure",
-        joint.c_str());
+        "cuMotion c-space joint %zu is '%s', but controller joint %zu is '%s' — "
+        "refusing a permuted IK state vector",
+        i, expected.c_str(), i, joint_names_[i].c_str());
       return controller_interface::CallbackReturn::ERROR;
     }
   }
@@ -420,7 +458,7 @@ controller_interface::return_type IkControllerBase::update(
   }
 
   UpdateTrackedJoints(false);
-  const bool has_active_target = ApplyPoseTargetsToRmpflow();
+  const bool has_active_target = ApplyPoseTargetsToRmpflow(dt);
   if (has_active_target) {
     SyncIntegratorToHardware(dt);
     rmpflow_->evalAccel(joint_position_integrated_, joint_velocity_integrated_, joint_accel_);
@@ -440,9 +478,15 @@ controller_interface::return_type IkControllerBase::update(
   // feed-forward effort term; a downstream chained stage may override it per
   // deployment (e.g. the isaac_ros_deploy SafetyController applies gravity-only
   // compensation in "overwrite" mode for the G1 arms). Writing it is still
-  // correct for chains that pass effort through (e.g. franka_fr3).
-  id_solver_->computeInverseDynamics(
-    joint_position_integrated_, joint_velocity_integrated_, joint_accel_, tau_ff_);
+  // correct for chains that pass effort through (e.g. franka_fr3). Disable
+  // enable_feedforward_effort for deployments that require zero effort here.
+  if (enable_feedforward_effort_) {
+    id_solver_->computeInverseDynamics(
+      joint_position_integrated_, joint_velocity_integrated_, joint_accel_, tau_ff_);
+  } else {
+    // Bypass inverse dynamics entirely when only position/velocity commands are needed.
+    tau_ff_.setZero();
+  }
 
   for (int i = 0; i < n_dof; ++i) {
     (void)command_interfaces_[hw_.pos_cmd[i]].set_value(q_target_(i));

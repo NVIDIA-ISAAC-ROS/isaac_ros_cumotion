@@ -76,4 +76,18 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_index_cpp REQUIRED)
+
+  ament_add_gtest(test_bimanual_ik_controller test/test_bimanual_ik_controller.cpp)
+  target_include_directories(test_bimanual_ik_controller PRIVATE include)
+  ament_target_dependencies(test_bimanual_ik_controller
+    ament_index_cpp controller_interface hardware_interface pinocchio rclcpp teleop_ros2_interfaces)
+  target_link_libraries(test_bimanual_ik_controller
+    isaac_ros_cumotion_controllers cumotion::cumotion)
+  install(DIRECTORY test/assets/
+    DESTINATION share/${PROJECT_NAME}/test/assets)
+endif()
+
 ament_auto_package()
