@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Minimal two-arm model for shared controller tests; no hardware or external assets. -->
+<robot name="bimanual_test">
+  <link name="base_link"/>
+  <link name="left_arm">
+    <inertial>
+      <origin xyz="0.2 0 0"/>
+      <mass value="1"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <joint name="left_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="left_arm"/>
+    <origin xyz="0 0.3 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2" upper="2" effort="20" velocity="1"/>
+  </joint>
+  <link name="right_arm">
+    <inertial>
+      <origin xyz="0.2 0 0"/>
+      <mass value="1"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <joint name="right_joint" type="revolute">
+    <parent link="base_link"/>
+    <child link="right_arm"/>
+    <origin xyz="0 -0.3 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2" upper="2" effort="20" velocity="1"/>
+  </joint>
+</robot>

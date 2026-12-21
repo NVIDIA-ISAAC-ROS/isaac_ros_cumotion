@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 
+#include "moveit/robot_state/conversions.hpp"
 #include "moveit_msgs/action/move_group.hpp"
 #include "moveit_msgs/msg/planning_options.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -69,6 +70,10 @@ void CumotionMoveGroupClient::updateGoal(
   const planning_interface::MotionPlanRequest & req)
 {
   planning_request_ = req;
+  // Plan & Execute sends an empty start state. Here we get the current robot state from the
+  // planning scene and use it as the start state.
+  moveit::core::robotStateToRobotStateMsg(
+    *planning_scene->getCurrentStateUpdated(req.start_state), planning_request_.start_state);
   planning_scene->getPlanningSceneMsg(planning_scene_);
 }
 
